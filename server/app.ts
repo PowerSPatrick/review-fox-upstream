@@ -10,6 +10,7 @@ import { type Exec, exec as realExec } from './exec';
 import { ghGitHub, type GitHub, withSlugCache } from './github';
 import { AgentRuns } from './review/agentRuns';
 import { BUILT_IN_AGENTS } from './review/plan';
+import type { RulePackProvider } from './review/rulePacks';
 import { registerAgentRoutes } from './routes/agents';
 import { registerCodeRoutes } from './routes/code';
 import type { RouteContext } from './routes/context';
@@ -22,6 +23,15 @@ import { registerSessionRoutes } from './routes/sessions';
 import { registerUpdateRoutes } from './routes/update';
 import { SessionStore } from './sessions';
 import { type Launcher, UpdateCheck } from './update';
+
+// eslint-disable-next-line no-duplicate-imports -- RulePackProvider is used by AppOptions and re-exported with the rule pack contract
+export type {
+  ExternalReviewer,
+  ExternalRule,
+  ExternalRulePack,
+  RulePackContext,
+  RulePackProvider,
+} from './review/rulePacks';
 
 export interface AppOptions {
   home: string;
@@ -38,6 +48,8 @@ export interface AppOptions {
   checkUpdatesOnStart?: boolean;
   // Started by bin/review-fox (main.ts, REVIEW_FOX_LAUNCHER=1): Update & restart can be offered.
   launcher?: Launcher;
+  // Optional external rule packs (or dynamic provider) merged into review plans.
+  rulePacks?: RulePackProvider;
 }
 
 // Used when no runner is configured: every run fails straight away.
@@ -116,6 +128,7 @@ export function buildApp(opts: AppOptions): FastifyInstance {
     appDir: opts.appDir,
     terminals: opts.terminals,
     runnerFallback: opts.runnerFallback ?? null,
+    rulePacks: opts.rulePacks,
     openStreams,
   };
   registerRepoRoutes(app, ctx);

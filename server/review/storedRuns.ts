@@ -3,7 +3,7 @@ import type { Db } from '../db';
 import { readStoredJson } from '../json';
 import { FOLLOW_UP } from './followUp';
 import type { Finding, ReviewResult } from './reviewers';
-import type { ReviewerRules } from './rules';
+import type { ReviewerRules, RuleSource } from './rules';
 
 // Agent runs as stored in agent_runs, findings and transcript_entries, read back as the API and
 // SSE send them. AgentRuns (agentRuns.ts) writes them.
@@ -51,7 +51,7 @@ export interface StoredFinding extends Omit<Finding, 'endLine' | 'suggestedFix'>
 // One rule as sent to a run (spec §5): `skipped` = left out to keep the prompt bounded.
 export interface SentRule {
   name: string;
-  source: 'project' | 'default';
+  source: RuleSource;
   scope?: string;
   truncated?: true;
   skipped?: true;

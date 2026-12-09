@@ -39,6 +39,7 @@ import {
 import { deleteOverride, OverrideError, readOverride, saveOverride } from './promptOverrides';
 import type { Pushback } from './pushback';
 import { type Reviewer, REVIEWERS, reviewerSpec, type ReviewResult } from './reviewers';
+import { extractExternalReviewers, resolveRulePacks, type RulePackProvider } from './rulePacks';
 import type { ReviewerRules } from './rules';
 
 export type Agent = Reviewer | Cartographer | FollowUpAgent;
@@ -115,17 +116,36 @@ export type PromptView =
 const EDITABLE = '\0editable\0';
 
 export async function reviewPlan(
-  deps: { db: Db; exec: Exec; github: GitHub },
+  deps: { db: Db; exec: Exec; github: GitHub; rulePacks?: RulePackProvider | undefined },
   session: Session,
 ): Promise<ReviewPlan> {
+  const packs = await resolveRulePacks(deps.rulePacks, {
+    repo: session.repo,
+    baseSha: session.baseSha,
+  });
+  const builtInKeys = BUILT_IN_AGENTS.map((a) => a.key);
+  const externalReviewers = extractExternalReviewers(packs, builtInKeys);
+  const mandatoryExternalKeys = externalReviewers
+    .filter((r) => r.mandatory === true)
+    .map((r) => r.key);
   // Read from the main repo, which holds the fetched commits and outlives the worktree.
   const extras = await discoverExtraReviewers(
     deps.exec,
     session.repo,
     session.baseSha,
-    BUILT_IN_AGENTS.map((a) => a.key),
+    builtInKeys,
+    mandatoryExternalKeys,
   );
-  const agents: Agent[] = [...REVIEWERS, ...extras.reviewers, CARTOGRAPHER];
+  const repoExtraKeys = new Set(extras.reviewers.map((r) => r.key));
+  const activeExternalReviewers = externalReviewers.filter(
+    (r) => r.mandatory === true || !repoExtraKeys.has(r.key),
+  );
+  const agents: Agent[] = [
+    ...REVIEWERS,
+    ...activeExternalReviewers,
+    ...extras.reviewers,
+    CARTOGRAPHER,
+  ];
   const config = parseRepoConfig(
     await readRepoConfig(deps.exec, session.repo, session.baseSha),
     agents.map((a) => a.key),
@@ -150,7 +170,7 @@ export async function reviewPlan(
   let context: Promise<ReviewContext> | undefined;
   const gathered = () => {
     if (!config.ok) throw new ConfigError(config.error);
-    context ??= gatherContext(deps, session, config.config);
+    context ??= gatherContext(deps, session, config.config, packs);
     return context;
   };
   // A head file's contents, or null when it isn't there (read in the main repo, as diffs are).
