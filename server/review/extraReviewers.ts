@@ -20,12 +20,14 @@ export const MAX_CHARS = 20_000; // also the limit on a prompt override
 // The repo file that defines the extra reviewer `key`.
 export const extraReviewerFile = (key: string): string => `${DIR}${key}.md`;
 
-// `reserved` = keys an extra may not take (built-in reviewers, Cartographer).
+// `reserved` = built-in agent keys an extra may not take; `mandatoryReserved` = mandatory
+// external reviewer keys that a repo file may not shadow.
 export async function discoverExtraReviewers(
   exec: Exec,
   cwd: string,
   baseSha: string,
   reserved: string[],
+  mandatoryReserved: readonly string[] = [],
 ): Promise<ExtraReviewers> {
   const git = async (...args: string[]) => (await exec('git', args, { cwd })).stdout;
   const paths = (await git('ls-tree', '--name-only', '-z', `${baseSha}:${DIR}`).catch(() => ''))
@@ -38,6 +40,7 @@ export async function discoverExtraReviewers(
       file.slice(0, -3),
       await git('show', `${baseSha}:${DIR}${file}`),
       reserved,
+      mandatoryReserved,
     );
     if (typeof parsed === 'string') result.errors.push(`${DIR}${file}: ${parsed}`);
     else result.reviewers.push(parsed);
@@ -46,9 +49,15 @@ export async function discoverExtraReviewers(
 }
 
 // A reviewer, or why the file can't be one.
-function parseReviewerFile(key: string, text: string, reserved: string[]): Reviewer | string {
+function parseReviewerFile(
+  key: string,
+  text: string,
+  reserved: string[],
+  mandatoryReserved: readonly string[],
+): Reviewer | string {
   if (!KEY.test(key)) return 'the file name must be a lowercase key (letters, digits, "-" or "_")';
   if (reserved.includes(key)) return `"${key}" is a built-in agent; rename the file`;
+  if (mandatoryReserved.includes(key)) return `"${key}" is a mandatory reviewer; rename the file`;
 
   const front = readFrontMatter(text);
   if (typeof front === 'string') return front;
