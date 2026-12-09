@@ -36,7 +36,13 @@ import {
   followUpSpec,
   isFollowUpAgent,
 } from './followUp';
-import { deleteOverride, OverrideError, readOverride, saveOverride } from './promptOverrides';
+import {
+  ConfidentialPromptError,
+  deleteOverride,
+  OverrideError,
+  readOverride,
+  saveOverride,
+} from './promptOverrides';
 import type { Pushback } from './pushback';
 import { type Reviewer, REVIEWERS, reviewerSpec, type ReviewResult } from './reviewers';
 import { extractExternalReviewers, resolveRulePacks, type RulePackProvider } from './rulePacks';
@@ -51,9 +57,14 @@ export const BUILT_IN_AGENTS: Agent[] = [...REVIEWERS, CARTOGRAPHER, FOLLOW_UP];
 // a built-in key.
 const isBuiltIn = (agent: Agent): boolean => BUILT_IN_AGENTS.some((a) => a.key === agent.key);
 
+// Whether `agent` is a confidential external reviewer whose prompt must never be disclosed.
+export const isConfidentialAgent = (agent: Agent): boolean =>
+  'confidential' in agent && agent.confidential;
+
 // What one agent is started with; T is its spec's output type.
 export interface Brief<T> {
   rules: ReviewerRules; // the rules sent; `missing` = nothing to review against
+  confidential: boolean; // true when the agent or any of its rules is marked confidential
   config: ReviewerConfig | undefined; // the agent's entry in the repo config
   spec: AgentSpec<T>; // with that entry applied
   prompt: string;
@@ -192,8 +203,11 @@ export async function reviewPlan(
       if ('error' in ctx.pushback)
         throw new Error(`Could not check review threads for pushback: ${ctx.pushback.error}`);
       const pushback = ctx.pushback.threads;
+      const rules = ctx.rules.forReviewer(agent.key);
       return {
-        rules: ctx.rules.forReviewer(agent.key),
+        rules,
+        confidential:
+          isConfidentialAgent(agent) || rules.rules.some((r) => r.confidential === true),
         config: undefined,
         spec: followUpSpec({ ...agent, guidance: editablePart(started(agent).agent).text }),
         prompt: await followUpPrompt(ctx, session, pushback, readHead),
@@ -205,8 +219,10 @@ export async function reviewPlan(
     // The Cartographer's prompt starts with its own task; a reviewer's with the default one.
     const task =
       agent.key === CARTOGRAPHER.key ? cartographerTask(reviewSubject(session)) : undefined;
+    const rules = ctx.rules.forReviewer(agent.key);
     return {
-      rules: ctx.rules.forReviewer(agent.key),
+      rules,
+      confidential: isConfidentialAgent(agent) || rules.rules.some((r) => r.confidential === true),
       config: config.config.reviewers[agent.key],
       spec: specOf(started(agent).agent),
       prompt: buildPrompt(ctx, session, agent.key, task),
@@ -217,6 +233,8 @@ export async function reviewPlan(
   function promptView(key: string): PromptView | undefined {
     const agent = agentOf(key);
     if (!agent) return undefined;
+    if (isConfidentialAgent(agent))
+      throw new ConfidentialPromptError('Confidential reviewer prompts cannot be viewed or edited');
     const shown = started(agent);
     const { text, replaced } = editablePart(shown.agent);
     const [before = '', after = ''] = specOf(replaced(EDITABLE)).systemPrompt.split(EDITABLE);
@@ -228,6 +246,8 @@ export async function reviewPlan(
   function changePrompt(key: string, change: () => void): PromptView | undefined {
     const agent = agentOf(key);
     if (!agent) return undefined;
+    if (isConfidentialAgent(agent))
+      throw new ConfidentialPromptError('Confidential reviewer prompts cannot be viewed or edited');
     if (!isBuiltIn(agent)) throw new OverrideError(`${agent.name}'s prompt can't be edited here`);
     change();
     return promptView(key);

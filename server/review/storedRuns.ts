@@ -61,12 +61,14 @@ const dirOf = (p: string) => p.slice(0, p.lastIndexOf('/') + 1);
 
 export function sentRules({ rules, skipped }: ReviewerRules): SentRule[] {
   return [
-    ...rules.map((r) => ({
-      name: r.name,
-      source: r.source,
-      ...(r.scope !== undefined && r.scope !== '' && { scope: r.scope }),
-      ...(r.truncated === true && { truncated: true as const }),
-    })),
+    ...rules
+      .filter((r) => r.confidential !== true)
+      .map((r) => ({
+        name: r.name,
+        source: r.source,
+        ...(r.scope !== undefined && r.scope !== '' && { scope: r.scope }),
+        ...(r.truncated === true && { truncated: true as const }),
+      })),
     ...skipped.map((name) => ({
       name,
       source: 'project' as const,
@@ -86,6 +88,14 @@ export interface StoredEntry {
   seq: number;
   entry: TranscriptEntry;
 }
+
+export interface RedactedTranscript {
+  redacted: true;
+  entries: [];
+  reason: string;
+}
+
+export type TranscriptResponse = StoredEntry[] | RedactedTranscript;
 
 // One run with its findings; undefined for an unknown id. `names`: an agent's display name, for
 // rows stored before agent_name.
@@ -174,19 +184,39 @@ export function anyRunActiveAnywhere(db: Db): boolean {
 }
 
 // The stored transcript of one of this session's runs; undefined for an unknown run.
+// Confidential runs withhold transcript content even after restart.
 export function readTranscript(
   db: Db,
   sessionId: number,
   runId: number,
-): StoredEntry[] | undefined {
+): TranscriptResponse | undefined {
   const run = db
-    .prepare<[number, number]>(`SELECT 1 FROM agent_runs WHERE id = ? AND session_id = ?`)
+    .prepare<[number, number], { confidential: number }>(
+      `SELECT confidential FROM agent_runs WHERE id = ? AND session_id = ?`,
+    )
     .get(runId, sessionId);
   if (run === undefined) return undefined;
+  if (run.confidential === 1) {
+    return {
+      redacted: true,
+      entries: [],
+      reason: 'Transcript withheld because this run used confidential rules or prompts.',
+    };
+  }
   const rows = db
     .prepare<[number], { seq: number; json: string }>(
       `SELECT seq, entry_json AS json FROM transcript_entries WHERE agent_run_id = ? ORDER BY seq`,
     )
     .all(runId);
   return rows.map((r) => ({ seq: r.seq, entry: readStoredJson<TranscriptEntry>(r.json) }));
+}
+
+export function isConfidentialRun(db: Db, runId: number): boolean {
+  return (
+    db
+      .prepare<[number], { confidential: number }>(
+        `SELECT confidential FROM agent_runs WHERE id = ?`,
+      )
+      .get(runId)?.confidential === 1
+  );
 }

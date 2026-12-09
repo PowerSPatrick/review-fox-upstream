@@ -59,6 +59,7 @@ export class RunDriver {
     private readonly control: RunControl,
     readonly id: number,
     readonly session: Session,
+    private confidential = false,
   ) {}
 
   // Reads the agent's events until it ends: working, usage on top of `prior`, transcript entries.
@@ -107,8 +108,9 @@ export class RunDriver {
   }
 
   // Stores each transcript entry and streams it. seq continues across a run's phases (the
-  // Cartographer runs two agents under one run id).
+  // Cartographer runs two agents under one run id). Confidential runs skip persistence and streaming.
   private transcriptWriter(agentKey: string): (entry: TranscriptEntry) => void {
+    if (this.confidential) return () => undefined;
     const { control, id, session } = this;
     const { db } = control.deps;
     const saveEntry = db.prepare<[number, number, string]>(
@@ -168,8 +170,13 @@ export class RunDriver {
     let ready: B;
     try {
       const b = await brief();
+      this.confidential ||= b.confidential;
       // Nothing to review against (Domain without domain rules): record it instead of a false pass.
-      this.update(`rules_sent = ?`, JSON.stringify(sentRules(b.rules)));
+      this.update(
+        `rules_sent = ?, confidential = ?`,
+        JSON.stringify(sentRules(b.rules)),
+        this.confidential ? 1 : 0,
+      );
       const { missing } = b.rules;
       if (missing !== null && missing !== '') {
         this.update(
