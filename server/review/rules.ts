@@ -3,7 +3,7 @@ import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import type { Exec } from '../exec';
-import type { ExternalRulePack } from './rulePacks';
+import { type ExternalRulePack, sortPacksMandatoryFirst } from './rulePacks';
 
 // Rules discovery (spec §5). Everything is read from the BASE commit, never the PR head or
 // worktree, so a PR can't rewrite its own rules (ADR 0001).
@@ -154,8 +154,7 @@ function externalRulesFor(
   const mandatory: Rule[] = [];
   const optional: Rule[] = [];
   const seen = new Set<string>();
-  const ordered = [...packs.filter((p) => p.mandatory), ...packs.filter((p) => !p.mandatory)];
-  for (const pack of ordered) {
+  for (const pack of sortPacksMandatoryFirst(packs)) {
     const packRules = pack.rules[key] ?? [];
     for (const r of packRules) {
       const k = ruleMatchKey(r.id);

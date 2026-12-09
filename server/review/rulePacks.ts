@@ -4,7 +4,7 @@ import type { Reviewer } from './reviewers';
 // Packs may contribute rules for built-in or custom reviewers and optional custom reviewers.
 
 const DEFAULT_EXTERNAL_MODEL = 'sonnet';
-const REVIEWER_KEY = /^[a-z0-9][a-z0-9_-]*$/;
+export const REVIEWER_KEY = /^[a-z0-9][a-z0-9_-]*$/;
 
 export interface ExternalRule {
   /** Opaque public rule identifier (cited in findings and rulesUsed). */
@@ -56,6 +56,10 @@ export async function resolveRulePacks(
   return typeof provider === 'function' ? provider(context) : provider;
 }
 
+export function sortPacksMandatoryFirst(packs: readonly ExternalRulePack[]): ExternalRulePack[] {
+  return [...packs.filter((p) => p.mandatory), ...packs.filter((p) => !p.mandatory)];
+}
+
 // Extracts validated custom reviewers from external packs. Mandatory packs take precedence over
 // non-mandatory packs on duplicate keys; built-in agent keys are rejected.
 export function extractExternalReviewers(
@@ -64,8 +68,7 @@ export function extractExternalReviewers(
 ): Reviewer[] {
   const reserved = new Set(builtInKeys);
   const byKey = new Map<string, Reviewer>();
-  const ordered = [...packs.filter((p) => p.mandatory), ...packs.filter((p) => !p.mandatory)];
-  for (const pack of ordered) {
+  for (const pack of sortPacksMandatoryFirst(packs)) {
     const reviewers = pack.reviewers ?? [];
     for (const r of reviewers) {
       if (!REVIEWER_KEY.test(r.key))

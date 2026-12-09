@@ -1,5 +1,6 @@
 import type { Exec } from '../exec';
 import type { Reviewer } from './reviewers';
+import { REVIEWER_KEY } from './rulePacks';
 
 // Per-repo extra reviewers (spec §6.1): every `.pr-review/reviewers/<key>.md` at the BASE
 // commit (ADR 0001) is one more reviewer with the built-ins' runner, prompt contract and
@@ -14,7 +15,6 @@ export interface ExtraReviewers {
 
 const EXTRA_REVIEWER_MODEL = 'sonnet';
 const DIR = '.pr-review/reviewers/';
-const KEY = /^[a-z0-9][a-z0-9_-]*$/;
 export const MAX_CHARS = 20_000; // also the limit on a prompt override
 
 // The repo file that defines the extra reviewer `key`.
@@ -55,7 +55,8 @@ function parseReviewerFile(
   reserved: string[],
   mandatoryReserved: readonly string[],
 ): Reviewer | string {
-  if (!KEY.test(key)) return 'the file name must be a lowercase key (letters, digits, "-" or "_")';
+  if (!REVIEWER_KEY.test(key))
+    return 'the file name must be a lowercase key (letters, digits, "-" or "_")';
   if (reserved.includes(key)) return `"${key}" is a built-in agent; rename the file`;
   if (mandatoryReserved.includes(key)) return `"${key}" is a mandatory reviewer; rename the file`;
 
