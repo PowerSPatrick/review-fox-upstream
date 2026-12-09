@@ -4,8 +4,12 @@ import { errorMessage } from '../../shared/errors';
 import { terminalName } from '../agents/hcTerminal';
 import { ActiveRunError } from '../review/agentRuns';
 import { ConfigError } from '../review/config';
-import { type PromptView, type ReviewPlan, reviewPlan } from '../review/plan';
-import { overriddenAgents, OverrideError } from '../review/promptOverrides';
+import { isConfidentialAgent, type PromptView, type ReviewPlan, reviewPlan } from '../review/plan';
+import {
+  ConfidentialPromptError,
+  overriddenAgents,
+  OverrideError,
+} from '../review/promptOverrides';
 import { runName } from '../review/runNames';
 import type { SessionEvent } from '../review/storedRuns';
 import { getSession, hasSession } from '../sessions';
@@ -119,9 +123,13 @@ export function registerAgentRoutes(app: FastifyInstance, ctx: RouteContext): vo
       const known = session && (await reviewPlan(ctx, session)).agent(req.params.key);
       if (!terminals || !session || !known)
         return reply.code(404).send({ error: 'No such open session or agent, or no hc terminals' });
+      if (isConfidentialAgent(known))
+        return reply.code(403).send({ error: 'Cannot attach a terminal to a confidential agent' });
       const run = agentRuns.latest(session.id).find((r) => r.agentKey === req.params.key);
       if (run?.status !== 'working')
         return reply.code(409).send({ error: 'The agent is not running' });
+      if (agentRuns.isConfidential(run.id))
+        return reply.code(403).send({ error: 'Cannot attach a terminal to a confidential agent' });
       const name = terminalName(
         runName(session, run.step === 'base-map' ? 'base-map' : req.params.key),
       );
@@ -204,6 +212,7 @@ export function registerAgentRoutes(app: FastifyInstance, ctx: RouteContext): vo
     try {
       shown = p && view(p, req.params.key);
     } catch (e) {
+      if (e instanceof ConfidentialPromptError) return reply.code(403).send({ error: e.message });
       if (e instanceof ConfigError) return reply.code(409).send({ error: e.message });
       if (e instanceof OverrideError) return reply.code(400).send({ error: e.message });
       throw e;
