@@ -898,4 +898,35 @@ describe('confidential rule pack redaction', () => {
       reason: expect.any(String) as unknown,
     });
   });
+
+  it('withholds runner error text when a confidential run fails with confidential rule prose in the error', async () => {
+    const secretRuleProse = 'CONFIDENTIAL-ERR-RULE-7788: Never accept unsigned JWT tokens.';
+    const confidentialPack: ExternalRulePack = {
+      id: 'confidential-error-guard',
+      mandatory: true,
+      confidential: true,
+      rules: {
+        security: [{ id: 'EXT-SEC-778', content: `${secretRuleProse}\n` }],
+      },
+    };
+    const { app, session } = await openSession({
+      rulePacks: [confidentialPack],
+      scripts: [
+        {
+          events: [],
+          exitCode: 1,
+          stderr: `fatal: failed while checking rule ${secretRuleProse}\n`,
+        },
+      ],
+    });
+
+    await app.inject({ method: 'POST', url: `/api/sessions/${session.id}/agents/security/run` });
+    const [run] = await settledRuns(app, session.id, 1);
+    expect(run).toMatchObject({
+      agentKey: 'security',
+      status: 'error',
+      error: expect.stringMatching(/error details withheld/i) as unknown,
+    });
+    expect(run?.error ?? '').not.toContain('Never accept unsigned JWT tokens');
+  });
 });

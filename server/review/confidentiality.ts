@@ -69,8 +69,25 @@ function outputTexts(result: ReviewResult): string[] {
   return texts;
 }
 
+export const CONFIDENTIAL_ERROR_WITHHELD =
+  'The confidential run failed (error details withheld to prevent disclosing confidential text).';
+
 export type ConfidentialCheckResult =
   { ok: true; result: ReviewResult } | { ok: false; reason: string };
+
+// Returns true if `text` appears to contain confidential rule prose or reviewer focus text.
+export function containsConfidentialLeak(
+  text: string,
+  knownRules: readonly Rule[],
+  confidentialTexts: readonly string[],
+): boolean {
+  if (text === '' || confidentialTexts.length === 0) return false;
+  const knownNames = new Set(knownRules.map((r) => normalize(r.name)));
+  const needles = extractNeedles(confidentialTexts, knownNames);
+  if (needles.length === 0) return false;
+  const normalized = normalize(text);
+  return needles.some((needle) => normalized.includes(needle));
+}
 
 // Verifies a confidential reviewer's structured output before persistence or draft creation:
 // 1. Fails closed if any output field appears to quote confidential rule prose or focus text.

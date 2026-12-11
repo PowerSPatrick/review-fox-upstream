@@ -166,10 +166,12 @@ export async function reviewPlan(
       baseSha: session.baseSha,
     });
   } catch (e) {
-    rulePackError =
-      e instanceof RulePackError
-        ? e.message
-        : `Could not load external rule packs: ${errorMessage(e)}`;
+    if (e instanceof RulePackError) {
+      rulePackError = e.message;
+    } else {
+      console.error(`Could not load external rule packs: ${errorMessage(e)}`);
+      rulePackError = 'Could not load external rule packs';
+    }
   }
   const builtInKeys = BUILT_IN_AGENTS.map((a) => a.key);
   const external = collectExternalReviewers(packs, builtInKeys);

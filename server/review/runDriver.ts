@@ -11,9 +11,11 @@ import type { Db } from '../db';
 import type { Exec } from '../exec';
 import type { GitHub } from '../github';
 import type { Session } from '../session';
+import { CONFIDENTIAL_ERROR_WITHHELD, containsConfidentialLeak } from './confidentiality';
 import { ConfigError } from './config';
 import type { Brief } from './plan';
 import { RulePackError } from './rulePacks';
+import type { Rule } from './rules';
 import { runLabel, runName } from './runNames';
 import { sentRules, type SessionEvent } from './storedRuns';
 
@@ -56,6 +58,9 @@ export const NO_USAGE: Usage = {
 // Cartographer run (cartographerRun.ts) share. It writes nothing once the server stops or the
 // run's session is closed.
 export class RunDriver {
+  private confidentialTexts: readonly string[] = [];
+  private knownRules: readonly Rule[] = [];
+
   constructor(
     private readonly control: RunControl,
     readonly id: number,
@@ -145,9 +150,13 @@ export class RunDriver {
   }
 
   fail(error: string): void {
+    const safeError =
+      this.confidential && containsConfidentialLeak(error, this.knownRules, this.confidentialTexts)
+        ? CONFIDENTIAL_ERROR_WITHHELD
+        : error;
     this.update(
       `status = 'error', error = ?, finished_at = ?`,
-      error,
+      safeError,
       this.control.deps.now().toISOString(),
     );
   }
@@ -172,6 +181,8 @@ export class RunDriver {
     try {
       const b = await brief();
       this.confidential ||= b.confidential;
+      this.confidentialTexts = b.confidentialTexts;
+      this.knownRules = b.rules.rules;
       // Nothing to review against (Domain without domain rules): record it instead of a false pass.
       this.update(
         `rules_sent = ?, confidential = ?`,

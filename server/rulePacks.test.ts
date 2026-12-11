@@ -509,15 +509,16 @@ describe('external rule packs', () => {
     };
     const { app, session } = await openSession({ rulePacks: provider });
 
-    // First call fails -> reported via config without 500, and rejection is NOT cached.
+    // First call fails -> reported via config with a generic message without 500, and rejection is NOT cached.
     const firstConfig = await app.inject({
       method: 'GET',
       url: `/api/sessions/${session.id}/config`,
     });
     expect(firstConfig.statusCode).toBe(200);
-    expect(firstConfig.json<{ error: string | null }>().error).toContain(
-      'transient pack store outage',
+    expect(firstConfig.json<{ error: string | null }>().error).toBe(
+      'Could not load external rule packs',
     );
+    expect(firstConfig.body).not.toContain('transient pack store outage');
     expect(calls).toBe(1);
 
     // Subsequent calls succeed once and reuse the memoized result across config, prompt, size, and run.
@@ -585,10 +586,10 @@ describe('external rule packs', () => {
     expect(run).toMatchObject({ agentKey: 'valid-custom', status: 'done' });
   });
 
-  it('maps a failing RulePackProvider cleanly across routes and fails runs closed without 500s', async () => {
+  it('maps a failing RulePackProvider cleanly across routes with a generic client message and fails runs closed without 500s', async () => {
     const terminals: AgentTerminals = { open: async () => undefined };
     const failingProvider: RulePackProvider = () => {
-      throw new Error('pack service unreachable');
+      throw new Error('postgres://internal-host:5432/secret pack service unreachable');
     };
     const { app, session } = await openSession({ rulePacks: failingProvider, terminals });
 
@@ -597,7 +598,10 @@ describe('external rule packs', () => {
       url: `/api/sessions/${session.id}/config`,
     });
     expect(configRes.statusCode).toBe(200);
-    expect(configRes.json<{ error: string | null }>().error).toContain('pack service unreachable');
+    expect(configRes.json<{ error: string | null }>().error).toBe(
+      'Could not load external rule packs',
+    );
+    expect(configRes.body).not.toContain('postgres://internal-host');
 
     const sizeRes = await app.inject({ method: 'GET', url: `/api/sessions/${session.id}/size` });
     expect(sizeRes.statusCode).toBe(200);
@@ -607,13 +611,15 @@ describe('external rule packs', () => {
       url: `/api/sessions/${session.id}/agents/security/prompt`,
     });
     expect(promptRes.statusCode).toBe(409);
-    expect(promptRes.json<{ error: string }>().error).toContain('pack service unreachable');
+    expect(promptRes.json<{ error: string }>().error).toBe('Could not load external rule packs');
+    expect(promptRes.body).not.toContain('postgres://internal-host');
 
     const termRes = await app.inject({
       method: 'POST',
       url: `/api/sessions/${session.id}/agents/security/terminal`,
     });
     expect(termRes.statusCode).toBe(409);
+    expect(termRes.body).not.toContain('postgres://internal-host');
 
     const runRes = await app.inject({
       method: 'POST',
@@ -624,7 +630,7 @@ describe('external rule packs', () => {
     expect(run).toMatchObject({
       agentKey: 'security',
       status: 'error',
-      error: expect.stringContaining('pack service unreachable') as unknown,
+      error: 'Could not load external rule packs',
     });
   });
 });
