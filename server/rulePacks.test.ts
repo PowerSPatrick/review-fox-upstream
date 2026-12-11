@@ -1,33 +1,38 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { createCliRunner } from './agents/cliRunner';
-import type { AgentInput, AgentRunner, AgentSpec } from './agents/runner';
-import {
-  buildApp,
-  type ExternalReviewer,
-  type ExternalRule,
-  type ExternalRulePack,
-  type RulePackContext,
-  type RulePackProvider,
+import type { AgentTerminals } from './agents/openTerminal';
+import type {
+  ExternalReviewer,
+  ExternalRule,
+  ExternalRulePack,
+  RulePackContext,
+  RulePackProvider,
 } from './app';
 import { openDb } from './db';
 import type { DraftView } from './drafts';
 import { exec as realExec } from './exec';
 import { reviewPlan } from './review/plan';
-import { extractExternalReviewers } from './review/rulePacks';
+import { extractExternalReviewers, RulePackError } from './review/rulePacks';
 import type { AgentRun } from './review/storedRuns';
-import { fakeClaude, type FakeScript, loadTranscript, withResult } from './testing/fakeClaude';
+import { loadTranscript, withResult } from './testing/fakeClaude';
 import { fakeGitHub, fakePr } from './testing/fakeGitHub';
-import { createSessionAndWait, makeFixtureRepo, testAppDir } from './testing/fixtures';
+import {
+  openReviewSession,
+  recordedFor,
+  type ReviewSessionSetup,
+  rulesPart,
+  settledRuns,
+  type TestApp,
+} from './testing/reviewSession';
 
 let tmp: string;
 let home: string;
 let root: string;
-let openedApp: App | undefined;
+let openedApp: TestApp | undefined;
 
 const sample = loadTranscript('security-sample');
 
@@ -44,80 +49,13 @@ afterEach(async () => {
   rmSync(tmp, { recursive: true, force: true });
 });
 
-interface RecordedRun {
-  spec: AgentSpec;
-  input: AgentInput;
-}
-
-interface Setup {
-  baseFiles?: Record<string, string>;
-  prFiles?: Record<string, string>;
-  scripts?: FakeScript[];
-  rulePacks?: RulePackProvider;
-}
-
-async function openSession({
-  baseFiles = {},
-  prFiles = {},
-  scripts = [{ events: sample }],
-  rulePacks,
-}: Setup = {}) {
-  const spawn = fakeClaude(...scripts);
-  const cli = createCliRunner({ spawn, userHome: '/home/user' });
-  const recorded: RecordedRun[] = [];
-  const runner: AgentRunner = {
-    start: (spec, input) => {
-      recorded.push({ spec, input });
-      return cli.start(spec, input);
-    },
-    cancel: (handle) => cli.cancel(handle),
-  };
-  const fixture = await makeFixtureRepo(tmp, join(root, 'widgets'), 7, {
-    baseFiles,
-    pr: (seed) => {
-      const files = { 'feature.ts': 'export const x = 1;\n', ...prFiles };
-      for (const [file, content] of Object.entries(files)) {
-        mkdirSync(dirname(join(seed, file)), { recursive: true });
-        writeFileSync(join(seed, file), content);
-      }
-    },
-  });
-  const github = fakeGitHub({ prs: [fakePr({ title: 'Change', additions: 1, changedFiles: 1 })] });
-  const app = buildApp({
-    appDir: testAppDir,
-    home,
-    roots: [root],
-    github,
-    runner,
-    ...(rulePacks !== undefined && { rulePacks }),
-  });
-  openedApp = app;
-  await app.inject({ method: 'POST', url: '/api/repos/open', payload: { path: fixture.path } });
-  return { app, recorded, session: await createSessionAndWait(app, fixture.path, 7) };
-}
-
-type App = ReturnType<typeof buildApp>;
-
-const agents = async (app: App, id: number) =>
-  (await app.inject({ method: 'GET', url: `/api/sessions/${id}/agents` })).json<AgentRun[]>();
-
-async function settled(app: App, id: number, count: number) {
-  for (let i = 0; i < 300; i++) {
-    const runs = await agents(app, id);
-    if (runs.length === count && runs.every((r) => r.status === 'done' || r.status === 'error'))
-      return runs;
-    await new Promise((r) => setTimeout(r, 10));
-  }
-  throw new Error(`runs never settled: ${JSON.stringify(await agents(app, id))}`);
+async function openSession(setup: ReviewSessionSetup = {}) {
+  const result = await openReviewSession({ tmp, home, root }, setup);
+  openedApp = result.app;
+  return result;
 }
 
 const runOf = (runs: AgentRun[], key: string) => runs.find((r) => r.agentKey === key);
-const recordedFor = (recorded: RecordedRun[], key: string) => {
-  const entry = recorded.find((r) => r.spec.key === key);
-  if (!entry) throw new Error(`${key} never started`);
-  return entry;
-};
-const rulesPart = (prompt: string) => prompt.slice(0, prompt.indexOf('<untrusted-pr-content>'));
 
 describe('external rule packs', () => {
   it('merges external rules into matching built-in reviewers and accepts external rule citations', async () => {
@@ -147,7 +85,7 @@ describe('external rule packs', () => {
     });
 
     await app.inject({ method: 'POST', url: `/api/sessions/${session.id}/agents/security/run` });
-    const [run] = await settled(app, session.id, 1);
+    const [run] = await settledRuns(app, session.id, 1);
     if (!run) throw new Error('Security did not run');
 
     const promptRules = rulesPart(recordedFor(recorded, 'security').input.prompt);
@@ -175,7 +113,7 @@ describe('external rule packs', () => {
     const { app, recorded, session } = await openSession({ rulePacks: [pack] });
 
     await app.inject({ method: 'POST', url: `/api/sessions/${session.id}/agents/domain/run` });
-    const [run] = await settled(app, session.id, 1);
+    const [run] = await settledRuns(app, session.id, 1);
     if (!run) throw new Error('Domain did not run');
 
     expect(run.verdict).not.toBe('no-rules');
@@ -219,7 +157,7 @@ describe('external rule packs', () => {
       ['compliance', 'Compliance Controls'],
       ['cartographer', 'Cartographer'],
     ]);
-    const runs = await settled(app, session.id, 6);
+    const runs = await settledRuns(app, session.id, 6);
 
     expect(contexts).toEqual([{ repo: session.repo, baseSha: session.baseSha }]);
 
@@ -292,7 +230,7 @@ describe('external rule packs', () => {
     });
 
     await app.inject({ method: 'POST', url: `/api/sessions/${session.id}/agents/security/run` });
-    const [run] = await settled(app, session.id, 1);
+    const [run] = await settledRuns(app, session.id, 1);
     if (!run) throw new Error('Security did not run');
 
     const promptRules = rulesPart(recordedFor(recorded, 'security').input.prompt);
@@ -369,7 +307,7 @@ describe('external rule packs', () => {
     });
 
     await app.inject({ method: 'POST', url: `/api/sessions/${session.id}/review` });
-    const runs = await settled(app, session.id, 7);
+    const runs = await settledRuns(app, session.id, 7);
 
     expect(runs.filter((r) => r.agentKey === 'compliance')).toHaveLength(1);
     expect(runs.filter((r) => r.agentKey === 'a11y')).toHaveLength(1);
@@ -414,7 +352,7 @@ describe('external rule packs', () => {
       url: `/api/sessions/${session.id}/agents/infra/run`,
     });
     expect(res.statusCode).toBe(200);
-    const [run] = await settled(app, session.id, 1);
+    const [run] = await settledRuns(app, session.id, 1);
     expect(run).toMatchObject({ agentKey: 'infra', name: 'Infrastructure', status: 'done' });
     expect(recordedFor(recorded, 'infra').spec.model).toBe('opus');
   });
@@ -430,7 +368,7 @@ describe('external rule packs', () => {
       'domain',
       'cartographer',
     ]);
-    const runs = await settled(app, session.id, 5);
+    const runs = await settledRuns(app, session.id, 5);
     expect(runOf(runs, 'domain')).toMatchObject({ status: 'done', verdict: 'no-rules' });
     const securityRules = rulesPart(recordedFor(recorded, 'security').input.prompt);
     expect(securityRules).not.toMatch(/mandatory external rules/i);
@@ -528,7 +466,7 @@ describe('external rule packs', () => {
     }
   });
 
-  it('rejects external reviewers with invalid keys, built-in collisions, or empty focus', () => {
+  it('rejects external reviewers with invalid keys, built-in collisions, or empty focus with RulePackError', () => {
     const basePack: ExternalRulePack = {
       id: 'bad-pack',
       mandatory: false,
@@ -540,7 +478,7 @@ describe('external rule packs', () => {
         [{ ...basePack, reviewers: [{ key: 'Bad Key', name: 'Bad', focus: 'Check.' }] }],
         ['security'],
       ),
-    ).toThrow(/invalid reviewer key/);
+    ).toThrow(RulePackError);
     expect(() =>
       extractExternalReviewers(
         [{ ...basePack, reviewers: [{ key: 'security', name: 'Shadow', focus: 'Check.' }] }],
@@ -553,5 +491,140 @@ describe('external rule packs', () => {
         ['security'],
       ),
     ).toThrow(/empty focus/);
+  });
+
+  it('memoizes function RulePackProvider per (repo, baseSha) across routes and does not cache rejections', async () => {
+    let calls = 0;
+    const provider: RulePackProvider = async () => {
+      calls++;
+      if (calls === 1) throw new Error('transient pack store outage');
+      return [
+        {
+          id: 'memoized-pack',
+          mandatory: false,
+          confidential: false,
+          rules: { security: [{ id: 'MEM-001', content: 'Check auth.\n' }] },
+        },
+      ];
+    };
+    const { app, session } = await openSession({ rulePacks: provider });
+
+    // First call fails -> reported via config without 500, and rejection is NOT cached.
+    const firstConfig = await app.inject({
+      method: 'GET',
+      url: `/api/sessions/${session.id}/config`,
+    });
+    expect(firstConfig.statusCode).toBe(200);
+    expect(firstConfig.json<{ error: string | null }>().error).toContain(
+      'transient pack store outage',
+    );
+    expect(calls).toBe(1);
+
+    // Subsequent calls succeed once and reuse the memoized result across config, prompt, size, and run.
+    const secondConfig = await app.inject({
+      method: 'GET',
+      url: `/api/sessions/${session.id}/config`,
+    });
+    expect(secondConfig.statusCode).toBe(200);
+    expect(secondConfig.json<{ error: string | null }>().error).toBeNull();
+    const promptRes = await app.inject({
+      method: 'GET',
+      url: `/api/sessions/${session.id}/agents/security/prompt`,
+    });
+    expect(promptRes.statusCode).toBe(200);
+    const sizeRes = await app.inject({ method: 'GET', url: `/api/sessions/${session.id}/size` });
+    expect(sizeRes.statusCode).toBe(200);
+    await app.inject({ method: 'POST', url: `/api/sessions/${session.id}/agents/security/run` });
+    await settledRuns(app, session.id, 1);
+
+    expect(calls).toBe(2);
+  });
+
+  it('skips malformed external reviewers and reports them in config without breaking plan-dependent routes', async () => {
+    const pack: ExternalRulePack = {
+      id: 'mixed-pack',
+      mandatory: false,
+      confidential: false,
+      rules: {},
+      reviewers: [
+        { key: 'Bad Key', name: 'Bad', focus: 'Check.' },
+        { key: 'security', name: 'Shadow', focus: 'Check.' },
+        { key: 'empty-focus', name: 'Empty', focus: ' \t ' },
+        { key: 'valid-custom', name: 'Valid Custom', focus: 'Check valid custom policy.' },
+      ],
+    };
+    const { app, session } = await openSession({ rulePacks: [pack] });
+
+    const configRes = await app.inject({
+      method: 'GET',
+      url: `/api/sessions/${session.id}/config`,
+    });
+    expect(configRes.statusCode).toBe(200);
+    expect(configRes.json()).toEqual({
+      error: null,
+      reviewerErrors: [
+        expect.stringMatching(/invalid reviewer key/) as unknown,
+        expect.stringMatching(/cannot define built-in agent key/) as unknown,
+        expect.stringMatching(/empty focus/) as unknown,
+      ],
+      customised: [],
+    });
+
+    const promptRes = await app.inject({
+      method: 'GET',
+      url: `/api/sessions/${session.id}/agents/security/prompt`,
+    });
+    expect(promptRes.statusCode).toBe(200);
+
+    const runRes = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${session.id}/agents/valid-custom/run`,
+    });
+    expect(runRes.statusCode).toBe(200);
+    const [run] = await settledRuns(app, session.id, 1);
+    expect(run).toMatchObject({ agentKey: 'valid-custom', status: 'done' });
+  });
+
+  it('maps a failing RulePackProvider cleanly across routes and fails runs closed without 500s', async () => {
+    const terminals: AgentTerminals = { open: async () => undefined };
+    const failingProvider: RulePackProvider = () => {
+      throw new Error('pack service unreachable');
+    };
+    const { app, session } = await openSession({ rulePacks: failingProvider, terminals });
+
+    const configRes = await app.inject({
+      method: 'GET',
+      url: `/api/sessions/${session.id}/config`,
+    });
+    expect(configRes.statusCode).toBe(200);
+    expect(configRes.json<{ error: string | null }>().error).toContain('pack service unreachable');
+
+    const sizeRes = await app.inject({ method: 'GET', url: `/api/sessions/${session.id}/size` });
+    expect(sizeRes.statusCode).toBe(200);
+
+    const promptRes = await app.inject({
+      method: 'GET',
+      url: `/api/sessions/${session.id}/agents/security/prompt`,
+    });
+    expect(promptRes.statusCode).toBe(409);
+    expect(promptRes.json<{ error: string }>().error).toContain('pack service unreachable');
+
+    const termRes = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${session.id}/agents/security/terminal`,
+    });
+    expect(termRes.statusCode).toBe(409);
+
+    const runRes = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${session.id}/agents/security/run`,
+    });
+    expect(runRes.statusCode).toBe(200);
+    const [run] = await settledRuns(app, session.id, 1);
+    expect(run).toMatchObject({
+      agentKey: 'security',
+      status: 'error',
+      error: expect.stringContaining('pack service unreachable') as unknown,
+    });
   });
 });

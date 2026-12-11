@@ -3,7 +3,7 @@ import type { AgentHandle } from '../agents/runner';
 import { runCartographer } from './cartographerRun';
 import { FOLLOW_UP, isFollowUpAgent } from './followUp';
 import { runFollowUp } from './followUpRun';
-import { type Agent, isConfidentialAgent, type ReviewPlan } from './plan';
+import type { Agent, ReviewPlan } from './plan';
 import { runReviewer } from './reviewerRun';
 import { type AgentRunsDeps, type RunControl, RunDriver } from './runDriver';
 import {
@@ -156,7 +156,9 @@ export class AgentRuns {
     if (active !== undefined) throw new ActiveRunError(`${reviewer.name} is already running`);
 
     // The default model until the driver has read the repo config.
-    const confidential = isConfidentialAgent(reviewer);
+    // Compute confidentiality from the plan before insert so queued/failed runs with confidential
+    // rules are immediately protected from terminal attach and transcript exposure.
+    const confidential = plan.isConfidential(reviewer);
     const { lastInsertRowid } = db
       .prepare(
         `INSERT INTO agent_runs (session_id, agent_key, agent_name, model, status, started_at, extra_instructions, confidential) VALUES (?, ?, ?, ?, 'queued', ?, ?, ?)`,

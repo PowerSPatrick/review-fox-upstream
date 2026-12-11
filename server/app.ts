@@ -10,7 +10,7 @@ import { type Exec, exec as realExec } from './exec';
 import { ghGitHub, type GitHub, withSlugCache } from './github';
 import { AgentRuns } from './review/agentRuns';
 import { BUILT_IN_AGENTS } from './review/plan';
-import type { RulePackProvider } from './review/rulePacks';
+import { memoizeRulePackProvider, type RulePackProvider } from './review/rulePacks';
 import { registerAgentRoutes } from './routes/agents';
 import { registerCodeRoutes } from './routes/code';
 import type { RouteContext } from './routes/context';
@@ -24,7 +24,6 @@ import { registerUpdateRoutes } from './routes/update';
 import { SessionStore } from './sessions';
 import { type Launcher, UpdateCheck } from './update';
 
-// eslint-disable-next-line no-duplicate-imports -- RulePackProvider is used by AppOptions and re-exported with the rule pack contract
 export type {
   ExternalReviewer,
   ExternalRule,
@@ -128,7 +127,7 @@ export function buildApp(opts: AppOptions): FastifyInstance {
     appDir: opts.appDir,
     terminals: opts.terminals,
     runnerFallback: opts.runnerFallback ?? null,
-    rulePacks: opts.rulePacks,
+    rulePacks: memoizeRulePackProvider(opts.rulePacks),
     openStreams,
   };
   registerRepoRoutes(app, ctx);

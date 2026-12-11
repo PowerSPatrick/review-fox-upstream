@@ -1,10 +1,10 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { createCliRunner } from './agents/cliRunner';
+import { createHcRunner } from './agents/hcRunner';
 import type { AgentTerminals } from './agents/openTerminal';
 import {
   type AgentEvent,
@@ -13,18 +13,26 @@ import {
   type AgentSpec,
   EventQueue,
 } from './agents/runner';
-import { buildApp, type ExternalRulePack, type RulePackProvider } from './app';
+import { buildApp, type ExternalRulePack } from './app';
 import { openDb } from './db';
 import { readStoredJson } from './json';
-import type { AgentRun } from './review/storedRuns';
-import { fakeClaude, type FakeScript, loadTranscript, withResult } from './testing/fakeClaude';
+import { loadTranscript, withResult } from './testing/fakeClaude';
 import { fakeGitHub, fakePr } from './testing/fakeGitHub';
-import { createSessionAndWait, makeFixtureRepo, testAppDir } from './testing/fixtures';
+import { fakeHc } from './testing/fakeHc';
+import { testAppDir } from './testing/fixtures';
+import {
+  openReviewSession,
+  recordedFor,
+  type ReviewSessionSetup,
+  sessionAgents,
+  settledRuns,
+  type TestApp,
+} from './testing/reviewSession';
 
 let tmp: string;
 let home: string;
 let root: string;
-let openedApp: App | undefined;
+let openedApp: TestApp | undefined;
 
 const sample = loadTranscript('security-sample');
 
@@ -41,83 +49,11 @@ afterEach(async () => {
   rmSync(tmp, { recursive: true, force: true });
 });
 
-type App = ReturnType<typeof buildApp>;
-
-interface RecordedRun {
-  spec: AgentSpec;
-  input: AgentInput;
+async function openSession(setup: ReviewSessionSetup = {}) {
+  const result = await openReviewSession({ tmp, home, root }, setup);
+  openedApp = result.app;
+  return result;
 }
-
-interface Setup {
-  baseFiles?: Record<string, string>;
-  prFiles?: Record<string, string>;
-  scripts?: FakeScript[];
-  rulePacks?: RulePackProvider;
-  runner?: AgentRunner;
-  terminals?: AgentTerminals;
-}
-
-async function openSession({
-  baseFiles = {},
-  prFiles = {},
-  scripts = [{ events: sample }],
-  rulePacks,
-  runner: customRunner,
-  terminals,
-}: Setup = {}) {
-  const spawn = fakeClaude(...scripts);
-  const cli = createCliRunner({ spawn, userHome: '/home/user' });
-  const recorded: RecordedRun[] = [];
-  const runner: AgentRunner = {
-    start: (spec, input) => {
-      recorded.push({ spec, input });
-      return (customRunner ?? cli).start(spec, input);
-    },
-    cancel: (handle) => (customRunner ?? cli).cancel(handle),
-  };
-  const fixture = await makeFixtureRepo(tmp, join(root, 'widgets'), 7, {
-    baseFiles,
-    pr: (seed) => {
-      const files = { 'feature.ts': 'export const x = 1;\n', ...prFiles };
-      for (const [file, content] of Object.entries(files)) {
-        mkdirSync(dirname(join(seed, file)), { recursive: true });
-        writeFileSync(join(seed, file), content);
-      }
-    },
-  });
-  const github = fakeGitHub({ prs: [fakePr({ title: 'Change', additions: 1, changedFiles: 1 })] });
-  const app = buildApp({
-    appDir: testAppDir,
-    home,
-    roots: [root],
-    github,
-    runner,
-    ...(terminals !== undefined && { terminals }),
-    ...(rulePacks !== undefined && { rulePacks }),
-  });
-  openedApp = app;
-  await app.inject({ method: 'POST', url: '/api/repos/open', payload: { path: fixture.path } });
-  return { app, recorded, session: await createSessionAndWait(app, fixture.path, 7) };
-}
-
-const agents = async (app: App, id: number) =>
-  (await app.inject({ method: 'GET', url: `/api/sessions/${id}/agents` })).json<AgentRun[]>();
-
-async function settled(app: App, id: number, count: number) {
-  for (let i = 0; i < 300; i++) {
-    const runs = await agents(app, id);
-    if (runs.length === count && runs.every((r) => r.status === 'done' || r.status === 'error'))
-      return runs;
-    await new Promise((r) => setTimeout(r, 10));
-  }
-  throw new Error(`runs never settled: ${JSON.stringify(await agents(app, id))}`);
-}
-
-const recordedFor = (recorded: RecordedRun[], key: string) => {
-  const entry = recorded.find((r) => r.spec.key === key);
-  if (!entry) throw new Error(`${key} never started`);
-  return entry;
-};
 
 describe('confidential rule pack redaction', () => {
   it('injects confidential rule prose and custom reviewer prompts in-memory only, omits confidential rules from rules_sent, and preserves opaque public rule IDs in findings and rulesUsed', async () => {
@@ -181,7 +117,7 @@ describe('confidential rule pack redaction', () => {
       },
     });
 
-    const { app, recorded, session } = await openSession({
+    const { app, recorded, spawn, session } = await openSession({
       baseFiles: { '.pr-review/rules/security/local.md': 'Local security rule.\n' },
       rulePacks: [confidentialPack, publicPack],
       scripts: [{ events: secResult }, { events: compResult }],
@@ -189,13 +125,28 @@ describe('confidential rule pack redaction', () => {
 
     await app.inject({ method: 'POST', url: `/api/sessions/${session.id}/agents/security/run` });
     await app.inject({ method: 'POST', url: `/api/sessions/${session.id}/agents/compliance/run` });
-    const runs = await settled(app, session.id, 2);
+    const runs = await settledRuns(app, session.id, 2);
 
     const secCall = recordedFor(recorded, 'security');
     const compCall = recordedFor(recorded, 'compliance');
+    expect(secCall.input.confidential).toBe(true);
+    expect(compCall.input.confidential).toBe(true);
+    expect(secCall.spec.systemPrompt).toMatch(
+      /never quote, reproduce, or paraphrase confidential/i,
+    );
+    expect(compCall.spec.systemPrompt).toMatch(
+      /never quote, reproduce, or paraphrase confidential/i,
+    );
     expect(secCall.input.prompt).toContain(secretRuleProse);
     expect(compCall.spec.systemPrompt).toContain(secretFocusProse);
     expect(compCall.input.prompt).toContain(secretRuleProse);
+
+    // CLI backend sends confidential user prompts via stdin, never in process argv.
+    expect(spawn.calls).toHaveLength(2);
+    for (const call of spawn.calls) {
+      expect(call.args.join(' ')).not.toContain(secretRuleProse);
+      expect(call.stdin).toContain(secretRuleProse);
+    }
 
     const secRun = runs.find((r) => r.agentKey === 'security');
     const compRun = runs.find((r) => r.agentKey === 'compliance');
@@ -340,7 +291,7 @@ describe('confidential rule pack redaction', () => {
     await app.inject({ method: 'POST', url: `/api/sessions/${session.id}/agents/compliance/run` });
     await app.inject({ method: 'POST', url: `/api/sessions/${session.id}/agents/standards/run` });
 
-    const runs = await settled(app, session.id, 3);
+    const runs = await settledRuns(app, session.id, 3);
     await readUntil(
       (buf) =>
         buf.includes('"agentKey":"security"') &&
@@ -506,7 +457,7 @@ describe('confidential rule pack redaction', () => {
 
     // Wait until all 3 runs reach 'working'.
     for (let i = 0; i < 300; i++) {
-      const runs = await agents(app, session.id);
+      const runs = await sessionAgents(app, session.id);
       if (runs.length === 3 && runs.every((r) => r.status === 'working')) break;
       await new Promise((r) => setTimeout(r, 10));
     }
@@ -655,7 +606,7 @@ describe('confidential rule pack redaction', () => {
       url: `/api/sessions/${session.id}/review`,
     });
     expect(reviewRes.statusCode).toBe(200);
-    const runs = await settled(app, session.id, 6);
+    const runs = await settledRuns(app, session.id, 6);
 
     // Collect every relevant HTTP response surface.
     const agentsRes = await app.inject({
@@ -731,5 +682,220 @@ describe('confidential rule pack redaction', () => {
     } finally {
       db.close();
     }
+  });
+
+  it('refuses confidential runs on the hc backend without writing task files while still running non-confidential agents', async () => {
+    const runsDir = join(tmp, 'hc-runs');
+    mkdirSync(runsDir, { recursive: true });
+    const hc = fakeHc((run) => {
+      run.status('working');
+      run.writeFindings({ summary: 'Clean.', findings: [], rulesUsed: [] });
+      run.status('done');
+    });
+    const hcRunner = createHcRunner({
+      exec: hc.exec,
+      spawn: hc.spawn,
+      userHome: '/home/user',
+      runsDir,
+      trustRetryMs: 1,
+    });
+    const confidentialPack: ExternalRulePack = {
+      id: 'hc-blocked',
+      mandatory: true,
+      confidential: true,
+      rules: {
+        security: [{ id: 'EXT-HC-001', content: 'CONFIDENTIAL-HC-RULE: Never write to disk.\n' }],
+      },
+    };
+    const { app, session } = await openSession({
+      rulePacks: [confidentialPack],
+      runner: hcRunner,
+    });
+
+    await app.inject({ method: 'POST', url: `/api/sessions/${session.id}/agents/security/run` });
+    const [secRun] = await settledRuns(app, session.id, 1);
+    expect(secRun).toMatchObject({
+      agentKey: 'security',
+      status: 'error',
+      error: expect.stringMatching(/not supported on the hc backend/i) as unknown,
+    });
+    expect(hc.calls).toEqual([]);
+    expect(readdirSync(runsDir)).toEqual([]);
+
+    // Non-confidential reviewer on the same hc backend is not refused and proceeds to launch hc.
+    await app.inject({ method: 'POST', url: `/api/sessions/${session.id}/agents/standards/run` });
+    const runs = await settledRuns(app, session.id, 2);
+    const standardsRun = runs.find((r) => r.agentKey === 'standards');
+    expect(hc.calls.some((c) => c[0] === 'hc' && c[1] === 'run')).toBe(true);
+    expect(standardsRun?.error ?? '').not.toMatch(/not supported on the hc backend/i);
+    await hcRunner.close();
+  });
+
+  it('withholds output and fails closed when an echoing model quotes confidential rule prose or focus, and drops unknown rulesUsed entries', async () => {
+    const secretRuleProse = 'CONFIDENTIAL-ECHO-RULE-1122: Reject hardcoded admin secrets.';
+    const secretFocusProse = 'CONFIDENTIAL-ECHO-FOCUS-3344: Verify tenant isolation boundaries.';
+    const confidentialPack: ExternalRulePack = {
+      id: 'confidential-echo-guard',
+      mandatory: true,
+      confidential: true,
+      rules: {
+        security: [{ id: 'EXT-SEC-501', content: `${secretRuleProse}\n` }],
+        compliance: [{ id: 'EXT-COMP-501', content: 'Keep audit trails immutable.\n' }],
+      },
+      reviewers: [
+        {
+          key: 'compliance',
+          name: 'Compliance Controls',
+          focus: secretFocusProse,
+        },
+      ],
+    };
+
+    const echoingRuleOutput = withResult(sample, {
+      structured_output: {
+        summary: 'Found a violation: rule says Reject hardcoded admin secrets.',
+        findings: [
+          {
+            severity: 'blocker',
+            file: 'feature.ts',
+            line: 1,
+            title: 'Hardcoded secret',
+            body: 'The rule says: Reject hardcoded admin secrets.',
+          },
+        ],
+        rulesUsed: [{ name: 'EXT-SEC-501', source: 'external' }],
+      },
+    });
+    const echoingFocusOutput = withResult(sample, {
+      structured_output: {
+        summary: 'Checked per instructions to Verify tenant isolation boundaries.',
+        findings: [],
+        rulesUsed: [{ name: 'EXT-COMP-501', source: 'external' }],
+      },
+    });
+    const cleanWithUnknownRulesUsed = withResult(sample, {
+      structured_output: {
+        summary: 'Found an issue citing EXT-SEC-501 only.',
+        findings: [
+          {
+            severity: 'major',
+            file: 'feature.ts',
+            line: 1,
+            title: 'Policy violation (EXT-SEC-501)',
+            body: 'Violates EXT-SEC-501.',
+          },
+        ],
+        rulesUsed: [
+          { name: 'EXT-SEC-501', source: 'external' },
+          { name: 'EXT-SEC-501', source: 'project' }, // forged source must be dropped
+          { name: 'fabricated-rule-label', source: 'external' }, // unknown rule name must be dropped
+        ],
+      },
+    });
+
+    const { app, session } = await openSession({
+      rulePacks: [confidentialPack],
+      scripts: [
+        { events: echoingRuleOutput },
+        { events: echoingFocusOutput },
+        { events: cleanWithUnknownRulesUsed },
+      ],
+    });
+
+    await app.inject({ method: 'POST', url: `/api/sessions/${session.id}/agents/security/run` });
+    await app.inject({ method: 'POST', url: `/api/sessions/${session.id}/agents/compliance/run` });
+    const firstRuns = await settledRuns(app, session.id, 2);
+
+    const secFailed = firstRuns.find((r) => r.agentKey === 'security');
+    const compFailed = firstRuns.find((r) => r.agentKey === 'compliance');
+    expect(secFailed).toMatchObject({
+      status: 'error',
+      summary: null,
+      findings: [],
+      error: expect.stringMatching(/withheld/i) as unknown,
+    });
+    expect(compFailed).toMatchObject({
+      status: 'error',
+      summary: null,
+      findings: [],
+      error: expect.stringMatching(/withheld/i) as unknown,
+    });
+
+    // Neither echoed prose nor any drafts from the failed runs exist in SQLite or API responses.
+    const draftsBefore = await app.inject({
+      method: 'GET',
+      url: `/api/sessions/${session.id}/drafts`,
+    });
+    expect(draftsBefore.json()).toEqual([]);
+
+    const db = openDb(home);
+    try {
+      const dump = JSON.stringify([
+        db.prepare(`SELECT * FROM agent_runs`).all(),
+        db.prepare(`SELECT * FROM findings`).all(),
+        db.prepare(`SELECT * FROM drafts`).all(),
+      ]);
+      expect(dump).not.toContain('Reject hardcoded admin secrets');
+      expect(dump).not.toContain('Verify tenant isolation boundaries');
+    } finally {
+      db.close();
+    }
+
+    // Re-run security with clean output containing forged/unknown rulesUsed: only known rule survives.
+    await app.inject({ method: 'POST', url: `/api/sessions/${session.id}/agents/security/run` });
+    const afterRetry = await settledRuns(app, session.id, 2);
+    const secClean = afterRetry.find((r) => r.agentKey === 'security');
+    expect(secClean).toMatchObject({
+      status: 'done',
+      rulesUsed: [{ name: 'EXT-SEC-501', source: 'external' }],
+    });
+  });
+
+  it('inserts built-in agents with confidential rules with confidential=1 immediately, even if brief fails before running', async () => {
+    const confidentialPack: ExternalRulePack = {
+      id: 'confidential-early-flag',
+      mandatory: true,
+      confidential: true,
+      rules: {
+        security: [{ id: 'EXT-SEC-900', content: 'Confidential pre-insert check.\n' }],
+      },
+    };
+    const { app, session } = await openSession({
+      // Invalid repo config causes brief() to fail before prepare() can update the row.
+      baseFiles: { '.pr-review/config.json': '{not valid json' },
+      rulePacks: [confidentialPack],
+    });
+
+    const startRes = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${session.id}/agents/security/run`,
+    });
+    expect(startRes.statusCode).toBe(200);
+    const [run] = await settledRuns(app, session.id, 1);
+    if (!run) throw new Error('missing security run');
+    expect(run.status).toBe('error');
+
+    const db = openDb(home);
+    try {
+      const flag = db
+        .prepare<[number], { confidential: number }>(
+          `SELECT confidential FROM agent_runs WHERE id = ?`,
+        )
+        .get(run.id)?.confidential;
+      expect(flag).toBe(1);
+    } finally {
+      db.close();
+    }
+
+    const transcript = await app.inject({
+      method: 'GET',
+      url: `/api/sessions/${session.id}/runs/${run.id}/transcript`,
+    });
+    expect(transcript.statusCode).toBe(200);
+    expect(transcript.json()).toEqual({
+      redacted: true,
+      entries: [],
+      reason: expect.any(String) as unknown,
+    });
   });
 });

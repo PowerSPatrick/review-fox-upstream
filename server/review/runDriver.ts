@@ -13,6 +13,7 @@ import type { GitHub } from '../github';
 import type { Session } from '../session';
 import { ConfigError } from './config';
 import type { Brief } from './plan';
+import { RulePackError } from './rulePacks';
 import { runLabel, runName } from './runNames';
 import { sentRules, type SessionEvent } from './storedRuns';
 
@@ -189,7 +190,9 @@ export class RunDriver {
       ready = { ...b, prompt: withExtraInstructions(b.prompt, extraInstructions) };
     } catch (e) {
       const message =
-        e instanceof ConfigError ? e.message : `Could not gather PR context: ${errorMessage(e)}`;
+        e instanceof ConfigError || e instanceof RulePackError
+          ? e.message
+          : `Could not gather PR context: ${errorMessage(e)}`;
       this.fail(message);
       return undefined;
     }
@@ -220,6 +223,7 @@ export class RunDriver {
       name: runName(session, name),
       labels: { pr: runLabel(session) },
       ...(diff && { diff }),
+      ...(this.confidential && { confidential: true }),
     });
     control.addHandle(id, handle);
     const record = this.transcriptWriter(spec.key);
